@@ -11,6 +11,19 @@ tls_key_path: ""
 
 The certificate should contain the full chain, else some clients, like the Tailscale Android client, will reject it.
 
+## Client certificate authentication (optional)
+
+Headscale can enforce mutual TLS for incoming connections. When enabled, all clients (HTTP and gRPC) must present a certificate signed by one of the configured client CAs before any request reaches the application.
+
+```yaml title="config.yaml"
+tls:
+  client_ca_paths:
+    - /etc/headscale/pki/client-ca.crt
+  require_client_cert: true
+```
+
+If `require_client_cert` is true but no `client_ca_paths` are set, headscale will refuse to start. When `require_client_cert` is false and `client_ca_paths` are provided, client certificates are optional but will still be verified if presented.
+
 ## Let's Encrypt / ACME
 
 To get a certificate automatically via [Let's Encrypt](https://letsencrypt.org/), set `tls_letsencrypt_hostname` to the desired certificate hostname. This name must resolve to the IP address(es) headscale is reachable on (i.e., it must correspond to the `server_url` configuration parameter). The certificate and Let's Encrypt account credentials will be stored in the directory configured in `tls_letsencrypt_cache_dir`. If the path is relative, it will be interpreted as relative to the directory the configuration file was read from.

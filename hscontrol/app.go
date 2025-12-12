@@ -3,6 +3,7 @@ package hscontrol
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -86,6 +87,8 @@ const (
 	privateKeyFileMode = 0o600
 	headscaleDirPerm   = 0o700
 )
+
+const clientCertContextKey contextKey = "client-cert"
 
 // Headscale represents the base app of the service.
 type Headscale struct {
@@ -318,6 +321,23 @@ func (h *Headscale) scheduledTasks(ctx context.Context) {
 	}
 }
 
+func (h *Headscale) grpcClientCertUnaryInterceptor(
+	ctx context.Context,
+	req any,
+	info *grpc.UnaryServerInfo,
+	handler grpc.UnaryHandler,
+) (any, error) {
+	if client, ok := peer.FromContext(ctx); ok {
+		if tlsInfo, ok := client.AuthInfo.(credentials.TLSInfo); ok {
+			if len(tlsInfo.State.PeerCertificates) > 0 {
+				ctx = context.WithValue(ctx, clientCertContextKey, tlsInfo.State.PeerCertificates[0])
+			}
+		}
+	}
+
+	return handler(ctx, req)
+}
+
 func (h *Headscale) grpcAuthenticationInterceptor(ctx context.Context,
 	req any,
 	info *grpc.UnaryServerInfo,
@@ -427,6 +447,16 @@ func (h *Headscale) httpAuthenticationMiddleware(next http.Handler) http.Handler
 	})
 }
 
+func (h *Headscale) clientCertContextMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(writer http.ResponseWriter, req *http.Request) {
+		if req.TLS != nil && len(req.TLS.PeerCertificates) > 0 {
+			req = req.WithContext(context.WithValue(req.Context(), clientCertContextKey, req.TLS.PeerCertificates[0]))
+		}
+
+		next.ServeHTTP(writer, req)
+	})
+}
+
 // ensureUnixSocketIsAbsent will check if the given path for headscales unix socket is clear
 // and will remove it if it is not.
 func (h *Headscale) ensureUnixSocketIsAbsent() error {
@@ -440,6 +470,7 @@ func (h *Headscale) ensureUnixSocketIsAbsent() error {
 
 func (h *Headscale) createRouter(grpcMux *grpcRuntime.ServeMux) *mux.Router {
 	router := mux.NewRouter()
+	router.Use(h.clientCertContextMiddleware)
 	router.Use(prometheusMiddleware)
 
 	router.HandleFunc(ts2021UpgradePath, h.NoiseUpgradeHandler).
@@ -666,6 +697,7 @@ func (h *Headscale) Serve() error {
 
 		grpcOptions := []grpc.ServerOption{
 			grpc.ChainUnaryInterceptor(
+				h.grpcClientCertUnaryInterceptor,
 				h.grpcAuthenticationInterceptor,
 				// Uncomment to debug grpc communication.
 				// zerolog.NewUnaryServerInterceptor(),
@@ -892,7 +924,7 @@ func (h *Headscale) getTLSSettings() (*tls.Config, error) {
 			// Configuration via autocert with TLS-ALPN-01 (https://tools.ietf.org/html/rfc8737)
 			// The RFC requires that the validation is done on port 443; in other words, headscale
 			// must be reachable on port 443.
-			return certManager.TLSConfig(), nil
+			return h.applyClientAuthSettings(certManager.TLSConfig())
 
 		case types.HTTP01ChallengeType:
 			// Configuration via autocert with HTTP-01. This requires listening on
@@ -913,7 +945,7 @@ func (h *Headscale) getTLSSettings() (*tls.Config, error) {
 					Msg("failed to set up a HTTP server")
 			}()
 
-			return certManager.TLSConfig(), nil
+			return h.applyClientAuthSettings(certManager.TLSConfig())
 
 		default:
 			return nil, errUnsupportedLetsEncryptChallengeType
@@ -936,9 +968,43 @@ func (h *Headscale) getTLSSettings() (*tls.Config, error) {
 		}
 
 		tlsConfig.Certificates[0], err = tls.LoadX509KeyPair(h.cfg.TLS.CertPath, h.cfg.TLS.KeyPath)
+		if err != nil {
+			return nil, err
+		}
 
-		return tlsConfig, err
+		return h.applyClientAuthSettings(tlsConfig)
 	}
+}
+
+func (h *Headscale) applyClientAuthSettings(tlsConfig *tls.Config) (*tls.Config, error) {
+	if tlsConfig == nil {
+		return nil, nil
+	}
+
+	if len(h.cfg.TLS.ClientCAPaths) > 0 {
+		clientCAPool := x509.NewCertPool()
+		for _, caPath := range h.cfg.TLS.ClientCAPaths {
+			caPEM, readErr := os.ReadFile(caPath)
+			if readErr != nil {
+				return nil, fmt.Errorf("reading client CA %q: %w", caPath, readErr)
+			}
+			if ok := clientCAPool.AppendCertsFromPEM(caPEM); !ok {
+				return nil, fmt.Errorf("failed to append client CA %q", caPath)
+			}
+		}
+		tlsConfig.ClientCAs = clientCAPool
+	}
+
+	if h.cfg.TLS.RequireClientCert {
+		if tlsConfig.ClientCAs == nil {
+			return nil, fmt.Errorf("client certificate auth is enabled but no client CAs are configured")
+		}
+		tlsConfig.ClientAuth = tls.RequireAndVerifyClientCert
+	} else if tlsConfig.ClientCAs != nil {
+		tlsConfig.ClientAuth = tls.VerifyClientCertIfGiven
+	}
+
+	return tlsConfig, nil
 }
 
 func readOrCreatePrivateKey(path string) (*key.MachinePrivate, error) {

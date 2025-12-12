@@ -226,6 +226,14 @@ tls_letsencrypt_listen: ":http"
 tls_cert_path: ""
 tls_key_path: ""
 
+# Optional: enforce mutual TLS for clients reaching headscale directly.
+tls:
+  # List of CA certificate paths used to verify client certificates.
+  # Leave empty to disable client certificate validation.
+  client_ca_paths: []
+  # When true, clients must present a certificate signed by one of the above CAs.
+  require_client_cert: false
+
 log:
   # Valid log levels: panic, fatal, error, warn, info, debug, trace
   level: info

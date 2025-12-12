@@ -22,8 +22,6 @@ const (
 	keepAliveInterval = 50 * time.Second
 )
 
-type contextKey string
-
 const nodeNameContextKey = contextKey("nodeName")
 
 type mapSession struct {

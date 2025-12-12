@@ -157,10 +157,11 @@ type DatabaseConfig struct {
 }
 
 type TLSConfig struct {
-	CertPath string
-	KeyPath  string
-
-	LetsEncrypt LetsEncryptConfig
+	CertPath          string
+	KeyPath           string
+	ClientCAPaths     []string
+	RequireClientCert bool
+	LetsEncrypt       LetsEncryptConfig
 }
 
 type LetsEncryptConfig struct {
@@ -344,6 +345,8 @@ func LoadConfig(path string, isFile bool) error {
 
 	viper.SetDefault("tls_letsencrypt_cache_dir", "/var/www/.cache")
 	viper.SetDefault("tls_letsencrypt_challenge_type", HTTP01ChallengeType)
+	viper.SetDefault("tls.client_ca_paths", []string{})
+	viper.SetDefault("tls.require_client_cert", false)
 
 	viper.SetDefault("log.level", "info")
 	viper.SetDefault("log.format", TextLogFormat)
@@ -480,6 +483,17 @@ func validateServerConfig() error {
 		errorText += "Fatal config error: server_url must start with https:// or http://\n"
 	}
 
+	if viper.GetBool("tls.require_client_cert") &&
+		len(viper.GetStringSlice("tls.client_ca_paths")) == 0 {
+		errorText += "Fatal config error: tls.require_client_cert is true but tls.client_ca_paths is empty\n"
+	}
+
+	if viper.GetBool("tls.require_client_cert") &&
+		viper.GetString("tls_letsencrypt_hostname") == "" &&
+		(viper.GetString("tls_cert_path") == "" || viper.GetString("tls_key_path") == "") {
+		errorText += "Fatal config error: tls.require_client_cert is true but TLS is not configured (set tls_cert_path/tls_key_path or tls_letsencrypt_hostname)\n"
+	}
+
 	// Minimum inactivity time out is keepalive timeout (60s) plus a few seconds
 	// to avoid races
 	minInactivityTimeout, _ := time.ParseDuration("65s")
@@ -536,6 +550,14 @@ func tlsConfig() TLSConfig {
 		KeyPath: util.AbsolutePathFromConfigPath(
 			viper.GetString("tls_key_path"),
 		),
+		ClientCAPaths: func() []string {
+			paths := viper.GetStringSlice("tls.client_ca_paths")
+			for i, path := range paths {
+				paths[i] = util.AbsolutePathFromConfigPath(path)
+			}
+			return paths
+		}(),
+		RequireClientCert: viper.GetBool("tls.require_client_cert"),
 	}
 }
 
