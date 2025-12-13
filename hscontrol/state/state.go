@@ -18,6 +18,7 @@ import (
 	"time"
 
 	hsdb "github.com/juanfont/headscale/hscontrol/db"
+	"github.com/juanfont/headscale/hscontrol/ipam"
 	"github.com/juanfont/headscale/hscontrol/policy"
 	"github.com/juanfont/headscale/hscontrol/policy/matcher"
 	"github.com/juanfont/headscale/hscontrol/routes"
@@ -70,7 +71,7 @@ type State struct {
 	// db provides persistent storage and database operations
 	db *hsdb.HSDatabase
 	// ipAlloc manages IP address allocation for nodes
-	ipAlloc *hsdb.IPAllocator
+	ipAlloc ipam.Allocator
 	// derpMap contains the current DERP relay configuration
 	derpMap atomic.Pointer[tailcfg.DERPMap]
 	// polMan handles policy evaluation and management
@@ -457,7 +458,18 @@ func (s *State) DeleteNode(node types.NodeView) (change.ChangeSet, error) {
 		return change.EmptySet, err
 	}
 
-	s.ipAlloc.FreeIPs(node.IPs())
+	var v4, v6 *netip.Addr
+	if ip := node.IPv4(); ip.Valid() {
+		addr := ip.Get()
+		v4 = &addr
+	}
+	if ip := node.IPv6(); ip.Valid() {
+		addr := ip.Get()
+		v6 = &addr
+	}
+	// Ignore release errors here to preserve deletion behavior; external
+	// allocators should reconcile via backfill if needed.
+	_ = s.ipAlloc.Release(v4, v6)
 
 	c := change.NodeRemoved(node.ID())
 
@@ -1186,10 +1198,16 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 	}
 
 	// Allocate new IPs
-	ipv4, ipv6, err := s.ipAlloc.Next()
+	ipv4, ipv6, err := s.ipAlloc.Allocate(s.ipAlloc.SupportsV4(), s.ipAlloc.SupportsV6())
 	if err != nil {
 		return types.NodeView{}, fmt.Errorf("allocating IPs: %w", err)
 	}
+	releaseOnError := true
+	defer func() {
+		if releaseOnError {
+			_ = s.ipAlloc.Release(ipv4, ipv6)
+		}
+	}()
 
 	nodeToRegister.IPv4 = ipv4
 	nodeToRegister.IPv6 = ipv6
@@ -1221,6 +1239,8 @@ func (s *State) createAndSaveNewNode(params newNodeParams) (types.NodeView, erro
 	if err != nil {
 		return types.NodeView{}, err
 	}
+
+	releaseOnError = false
 
 	// Add to NodeStore after database creates the ID
 	return s.nodeStore.PutNode(*savedNode), nil

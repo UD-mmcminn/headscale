@@ -46,6 +46,13 @@ const (
 	IPAllocationStrategyRandom     IPAllocationStrategy = "random"
 )
 
+type IPAMProvider string
+
+const (
+	IPAMProviderInternal IPAMProvider = "internal"
+	IPAMProviderNetbox   IPAMProvider = "netbox"
+)
+
 type PolicyMode string
 
 const (
@@ -64,6 +71,8 @@ type Config struct {
 	PrefixV4                       *netip.Prefix
 	PrefixV6                       *netip.Prefix
 	IPAllocation                   IPAllocationStrategy
+	IPAMProvider                   IPAMProvider
+	Netbox                         NetboxConfig
 	NoisePrivateKeyPath            string
 	BaseDomain                     string
 	Log                            LogConfig
@@ -116,6 +125,20 @@ type DNSConfig struct {
 type Nameservers struct {
 	Global []string
 	Split  map[string][]string
+}
+
+// NetboxConfig holds configuration for a NetBox-backed IPAM provider.
+type NetboxConfig struct {
+	URL                string        `mapstructure:"url"`
+	Token              string        `mapstructure:"token"`
+	Timeout            time.Duration `mapstructure:"timeout"`
+	InsecureSkipVerify bool          `mapstructure:"insecure_skip_verify"`
+	Prefix4ID          int64         `mapstructure:"prefix4_id"`
+	Prefix6ID          int64         `mapstructure:"prefix6_id"`
+	VRFID              int64         `mapstructure:"vrf_id"`
+	TenantID           int64         `mapstructure:"tenant_id"`
+	SiteID             int64         `mapstructure:"site_id"`
+	Description        string        `mapstructure:"description"`
 }
 
 type SqliteConfig struct {
@@ -398,6 +421,8 @@ func LoadConfig(path string, isFile bool) error {
 	viper.SetDefault("tuning.node_store_batch_timeout", "500ms")
 
 	viper.SetDefault("prefixes.allocation", string(IPAllocationStrategySequential))
+	viper.SetDefault("ipam.provider", string(IPAMProviderInternal))
+	viper.SetDefault("ipam.netbox.timeout", "10s")
 
 	if err := viper.ReadInConfig(); err != nil {
 		if _, ok := err.(viper.ConfigFileNotFoundError); ok {
@@ -945,6 +970,22 @@ func LoadServerConfig() (*Config, error) {
 		)
 	}
 
+	ipamProviderStr := viper.GetString("ipam.provider")
+	var ipamProvider IPAMProvider
+	switch ipamProviderStr {
+	case "", string(IPAMProviderInternal):
+		ipamProvider = IPAMProviderInternal
+	case string(IPAMProviderNetbox):
+		ipamProvider = IPAMProviderNetbox
+	default:
+		return nil, fmt.Errorf(
+			"config error, ipam.provider is set to %s, which is not a supported provider, allowed options: %s, %s",
+			ipamProviderStr,
+			IPAMProviderInternal,
+			IPAMProviderNetbox,
+		)
+	}
+
 	dnsConfig, err := dns()
 	if err != nil {
 		return nil, err
@@ -953,6 +994,23 @@ func LoadServerConfig() (*Config, error) {
 	derpConfig := derpConfig()
 	logTailConfig := logtailConfig()
 	randomizeClientPort := viper.GetBool("randomize_client_port")
+
+	netboxConfig := NetboxConfig{
+		URL:                viper.GetString("ipam.netbox.url"),
+		Token:              viper.GetString("ipam.netbox.token"),
+		Timeout:            viper.GetDuration("ipam.netbox.timeout"),
+		InsecureSkipVerify: viper.GetBool("ipam.netbox.insecure_skip_verify"),
+		Prefix4ID:          viper.GetInt64("ipam.netbox.prefix4_id"),
+		Prefix6ID:          viper.GetInt64("ipam.netbox.prefix6_id"),
+		VRFID:              viper.GetInt64("ipam.netbox.vrf_id"),
+		TenantID:           viper.GetInt64("ipam.netbox.tenant_id"),
+		SiteID:             viper.GetInt64("ipam.netbox.site_id"),
+		Description:        viper.GetString("ipam.netbox.description"),
+	}
+
+	if ipamProvider == IPAMProviderNetbox {
+		return nil, fmt.Errorf("ipam.provider %q is not implemented yet", ipamProvider)
+	}
 
 	oidcClientSecret := viper.GetString("oidc.client_secret")
 	oidcClientSecretPath := viper.GetString("oidc.client_secret_path")
@@ -993,6 +1051,8 @@ func LoadServerConfig() (*Config, error) {
 		PrefixV4:     prefix4,
 		PrefixV6:     prefix6,
 		IPAllocation: IPAllocationStrategy(alloc),
+		IPAMProvider: ipamProvider,
+		Netbox:       netboxConfig,
 
 		NoisePrivateKeyPath: util.AbsolutePathFromConfigPath(
 			viper.GetString("noise.private_key_path"),

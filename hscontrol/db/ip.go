@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"math/big"
 	"net/netip"
+	"strings"
 	"sync"
 
+	"github.com/juanfont/headscale/hscontrol/ipam"
 	"github.com/juanfont/headscale/hscontrol/types"
 	"github.com/juanfont/headscale/hscontrol/util"
 	"github.com/rs/zerolog/log"
@@ -131,7 +133,19 @@ func NewIPAllocator(
 	return &ret, nil
 }
 
-func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
+// SupportsV4 reports if IPv4 allocation is enabled.
+func (i *IPAllocator) SupportsV4() bool {
+	return i != nil && i.prefix4 != nil
+}
+
+// SupportsV6 reports if IPv6 allocation is enabled.
+func (i *IPAllocator) SupportsV6() bool {
+	return i != nil && i.prefix6 != nil
+}
+
+// Allocate hands out IPv4/IPv6 addresses depending on the requested families.
+// Either address can be nil if not requested or unsupported.
+func (i *IPAllocator) Allocate(needV4, needV6 bool) (*netip.Addr, *netip.Addr, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
@@ -139,7 +153,11 @@ func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
 	var ret4 *netip.Addr
 	var ret6 *netip.Addr
 
-	if i.prefix4 != nil {
+	if needV4 {
+		if i.prefix4 == nil {
+			return nil, nil, fmt.Errorf("allocating IPv4 address: %w", ErrCouldNotAllocateIP)
+		}
+
 		ret4, err = i.next(i.prev4, i.prefix4)
 		if err != nil {
 			return nil, nil, fmt.Errorf("allocating IPv4 address: %w", err)
@@ -147,7 +165,11 @@ func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
 		i.prev4 = *ret4
 	}
 
-	if i.prefix6 != nil {
+	if needV6 {
+		if i.prefix6 == nil {
+			return nil, nil, fmt.Errorf("allocating IPv6 address: %w", ErrCouldNotAllocateIP)
+		}
+
 		ret6, err = i.next(i.prev6, i.prefix6)
 		if err != nil {
 			return nil, nil, fmt.Errorf("allocating IPv6 address: %w", err)
@@ -156,6 +178,10 @@ func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
 	}
 
 	return ret4, ret6, nil
+}
+
+func (i *IPAllocator) Next() (*netip.Addr, *netip.Addr, error) {
+	return i.Allocate(i.SupportsV4(), i.SupportsV6())
 }
 
 var ErrCouldNotAllocateIP = errors.New("failed to allocate IP")
@@ -258,95 +284,201 @@ func isTailscaleReservedIP(ip netip.Addr) bool {
 		tsaddr.TailscaleServiceIPv6() == ip
 }
 
-// BackfillNodeIPs will take a database transaction, and
-// iterate through all of the current nodes in headscale
-// and ensure it has IP addresses according to the current
-// configuration.
-// This means that if both IPv4 and IPv6 is set in the
-// config, and some nodes are missing that type of IP,
-// it will be added.
-// If a prefix type has been removed (IPv4 or IPv6), it
-// will remove the IPs in that family from the node.
-func (db *HSDatabase) BackfillNodeIPs(i *IPAllocator) ([]string, error) {
-	var err error
-	var ret []string
-	err = db.Write(func(tx *gorm.DB) error {
-		if i == nil {
-			return errors.New("backfilling IPs: ip allocator was nil")
-		}
-
-		log.Trace().Caller().Msgf("starting to backfill IPs")
-
-		nodes, err := ListNodes(tx)
-		if err != nil {
-			return fmt.Errorf("listing nodes to backfill IPs: %w", err)
-		}
-
-		for _, node := range nodes {
-			log.Trace().Caller().Uint64("node.id", node.ID.Uint64()).Str("node.name", node.Hostname).Msg("IP backfill check started because node found in database")
-
-			changed := false
-			// IPv4 prefix is set, but node ip is missing, alloc
-			if i.prefix4 != nil && node.IPv4 == nil {
-				ret4, err := i.nextLocked(i.prev4, i.prefix4)
-				if err != nil {
-					return fmt.Errorf("failed to allocate ipv4 for node(%d): %w", node.ID, err)
-				}
-
-				node.IPv4 = ret4
-				changed = true
-				ret = append(ret, fmt.Sprintf("assigned IPv4 %q to Node(%d) %q", ret4.String(), node.ID, node.Hostname))
-			}
-
-			// IPv6 prefix is set, but node ip is missing, alloc
-			if i.prefix6 != nil && node.IPv6 == nil {
-				ret6, err := i.nextLocked(i.prev6, i.prefix6)
-				if err != nil {
-					return fmt.Errorf("failed to allocate ipv6 for node(%d): %w", node.ID, err)
-				}
-
-				node.IPv6 = ret6
-				changed = true
-				ret = append(ret, fmt.Sprintf("assigned IPv6 %q to Node(%d) %q", ret6.String(), node.ID, node.Hostname))
-			}
-
-			// IPv4 prefix is not set, but node has IP, remove
-			if i.prefix4 == nil && node.IPv4 != nil {
-				ret = append(ret, fmt.Sprintf("removing IPv4 %q from Node(%d) %q", node.IPv4.String(), node.ID, node.Hostname))
-				node.IPv4 = nil
-				changed = true
-			}
-
-			// IPv6 prefix is not set, but node has IP, remove
-			if i.prefix6 == nil && node.IPv6 != nil {
-				ret = append(ret, fmt.Sprintf("removing IPv6 %q from Node(%d) %q", node.IPv6.String(), node.ID, node.Hostname))
-				node.IPv6 = nil
-				changed = true
-			}
-
-			if changed {
-				// Use Updates() with Select() to only update IP fields, avoiding overwriting
-				// other fields like Expiry. We need Select() because Updates() alone skips
-				// zero values, but we DO want to update IPv4/IPv6 to nil when removing them.
-				// See issue #2862.
-				err := tx.Model(node).Select("ipv4", "ipv6").Updates(node).Error
-				if err != nil {
-					return fmt.Errorf("saving node(%d) after adding IPs: %w", node.ID, err)
-				}
-			}
-		}
-
-		return nil
-	})
-
-	return ret, err
-}
-
-func (i *IPAllocator) FreeIPs(ips []netip.Addr) {
+// Release frees the provided IPs from the allocator's used set.
+func (i *IPAllocator) Release(v4, v6 *netip.Addr) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
-	for _, ip := range ips {
-		i.usedIPs.Remove(ip)
+	if v4 != nil {
+		i.usedIPs.Remove(*v4)
 	}
+	if v6 != nil {
+		i.usedIPs.Remove(*v6)
+	}
+
+	return nil
+}
+
+// Ensure marks the provided IPs as in-use within the allocator.
+func (i *IPAllocator) Ensure(v4, v6 *netip.Addr) error {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	if v4 != nil {
+		i.usedIPs.Add(*v4)
+	}
+	if v6 != nil {
+		i.usedIPs.Add(*v6)
+	}
+
+	return nil
+}
+
+// BackfillNodeIPs iterates through all nodes and aligns their IP assignments
+// with the currently configured prefixes. It is intended to be an admin
+// operation invoked via the CLI/gRPC endpoint. External IPAM calls are done
+// outside of database transactions to avoid holding locks while waiting on
+// remote systems. Each node is processed independently to limit lock scope.
+func (db *HSDatabase) BackfillNodeIPs(alloc ipam.Allocator) ([]string, error) {
+	if alloc == nil {
+		return nil, errors.New("backfilling IPs: ip allocator was nil")
+	}
+
+	enableV4 := alloc.SupportsV4()
+	enableV6 := alloc.SupportsV6()
+
+	log.Trace().Caller().Msgf("starting to backfill IPs")
+
+	nodes, err := db.ListNodes()
+	if err != nil {
+		return nil, fmt.Errorf("listing nodes to backfill IPs: %w", err)
+	}
+
+	var ret []string
+
+	for _, node := range nodes {
+		log.Trace().Caller().Uint64("node.id", node.ID.Uint64()).Str("node.name", node.Hostname).Msg("IP backfill check started because node found in database")
+
+		needV4 := enableV4 && node.IPv4 == nil
+		needV6 := enableV6 && node.IPv6 == nil
+		removeV4 := !enableV4 && node.IPv4 != nil
+		removeV6 := !enableV6 && node.IPv6 != nil
+
+		// Ensure existing addresses that will remain are registered in the allocator.
+		var ensureV4 *netip.Addr
+		var ensureV6 *netip.Addr
+		if enableV4 && node.IPv4 != nil && !needV4 {
+			ensureV4 = node.IPv4
+		}
+		if enableV6 && node.IPv6 != nil && !needV6 {
+			ensureV6 = node.IPv6
+		}
+		if ensureV4 != nil || ensureV6 != nil {
+			if err := alloc.Ensure(ensureV4, ensureV6); err != nil {
+				return ret, fmt.Errorf("ensuring existing IPs for node(%d): %w", node.ID, err)
+			}
+		}
+
+		// No changes needed for this node.
+		if !needV4 && !needV6 && !removeV4 && !removeV6 {
+			continue
+		}
+
+		var newV4 *netip.Addr = node.IPv4
+		var newV6 *netip.Addr = node.IPv6
+
+		// Allocate outside of DB transaction.
+		var allocatedV4, allocatedV6 *netip.Addr
+		if needV4 || needV6 {
+			allocatedV4, allocatedV6, err = alloc.Allocate(needV4, needV6)
+			if err != nil {
+				return ret, fmt.Errorf("allocating IPs for node(%d): %w", node.ID, err)
+			}
+			if needV4 {
+				newV4 = allocatedV4
+				ret = append(ret, fmt.Sprintf("assigned IPv4 %q to Node(%d) %q", allocatedV4.String(), node.ID, node.Hostname))
+			}
+			if needV6 {
+				newV6 = allocatedV6
+				ret = append(ret, fmt.Sprintf("assigned IPv6 %q to Node(%d) %q", allocatedV6.String(), node.ID, node.Hostname))
+			}
+		}
+
+		// Apply removals in desired state.
+		if removeV4 {
+			newV4 = nil
+			ret = append(ret, fmt.Sprintf("removing IPv4 %q from Node(%d) %q", node.IPv4.String(), node.ID, node.Hostname))
+		}
+		if removeV6 {
+			newV6 = nil
+			ret = append(ret, fmt.Sprintf("removing IPv6 %q from Node(%d) %q", node.IPv6.String(), node.ID, node.Hostname))
+		}
+
+		err = db.Write(func(tx *gorm.DB) error {
+			if addrEqual(node.IPv4, newV4) && addrEqual(node.IPv6, newV6) {
+				return nil
+			}
+
+			nodeCopy := *node
+			nodeCopy.IPv4 = newV4
+			nodeCopy.IPv6 = newV6
+
+			// Only update if the IPs have not changed since planning.
+			whereCond, whereArgs := addrWhere(node.IPv4, node.IPv6)
+
+			result := tx.Model(node).
+				Where(whereCond, whereArgs...).
+				Select("ipv4", "ipv6").
+				Updates(&nodeCopy)
+			if result.Error != nil {
+				return fmt.Errorf("saving node(%d) after backfilling IPs: %w", node.ID, result.Error)
+			}
+			if result.RowsAffected == 0 {
+				return fmt.Errorf("backfill aborted: node(%d) IPs changed during backfill", node.ID)
+			}
+
+			return nil
+		})
+		if err != nil {
+			// Roll back any addresses we allocated for this node.
+			if needV4 || needV6 {
+				if releaseErr := alloc.Release(allocatedV4, allocatedV6); releaseErr != nil {
+					log.Warn().Err(releaseErr).Uint64("node.id", node.ID.Uint64()).Msg("failed to release allocated IPs during backfill rollback")
+				}
+			}
+
+			return ret, err
+		}
+
+		// After DB success, release any IPs that should be removed.
+		if removeV4 || removeV6 {
+			if err := alloc.Release(func() *netip.Addr {
+				if removeV4 {
+					return node.IPv4
+				}
+				return nil
+			}(), func() *netip.Addr {
+				if removeV6 {
+					return node.IPv6
+				}
+				return nil
+			}()); err != nil {
+				return ret, fmt.Errorf("releasing IPs for node(%d): %w", node.ID, err)
+			}
+		}
+	}
+
+	return ret, nil
+}
+
+func addrEqual(a, b *netip.Addr) bool {
+	switch {
+	case a == nil && b == nil:
+		return true
+	case a == nil || b == nil:
+		return false
+	default:
+		return *a == *b
+	}
+}
+
+func addrWhere(v4, v6 *netip.Addr) (string, []any) {
+	conds := make([]string, 0, 2)
+	args := make([]any, 0, 2)
+
+	if v4 == nil {
+		conds = append(conds, "ipv4 IS NULL")
+	} else {
+		conds = append(conds, "ipv4 = ?")
+		args = append(args, v4.String())
+	}
+
+	if v6 == nil {
+		conds = append(conds, "ipv6 IS NULL")
+	} else {
+		conds = append(conds, "ipv6 = ?")
+		args = append(args, v6.String())
+	}
+
+	return strings.Join(conds, " AND "), args
 }
